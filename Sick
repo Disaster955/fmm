@@ -1,0 +1,169 @@
+--=============================================================
+-- AUTO-SICK base universal
+-- 1) ejecutar  2) jugar 2-3 notas para que aprenda la firma
+-- 3) RIGHT SHIFT o el botón para activar
+--=============================================================
+local RS         = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UIS        = game:GetService("UserInputService")
+local LP         = game:GetService("Players").LocalPlayer
+
+local CFG = {
+    offset   = 0.018,      -- compensación de ping, calibrar acá
+    jitter   = 0.003,      -- ruido para no quedar clavado en 0.000
+    force    = "Sick",     -- lo que devuelve el hook de juicio
+    autoplay = false,
+}
+getgenv().CFG = CFG
+
+-- ---------- 1. hook de la función de juicio ----------
+local judgeFn, judgeName
+for _, o in ipairs(getgc(true)) do
+    if type(o) == "table" then
+        for k, v in pairs(o) do
+            if type(v) == "function" and type(k) == "string" then
+                local n = k:lower()
+                if n:find("judge") or n:find("rating") or n:find("accuracy") then
+                    judgeFn, judgeName = v, k
+                    break
+                end
+            end
+        end
+    end
+    if judgeFn then break end
+end
+
+if judgeFn then
+    local orig = judgeFn
+    local ok = pcall(hookfunction, orig, function(...)
+        if getgenv().CFG.force then return getgenv().CFG.force end
+        return orig(...)
+    end)
+    print(ok and ("[juicio hookeado] " .. judgeName) or "[juicio] hookfunction fallo")
+else
+    warn("[juicio] no encontrado, dependo solo del botplay")
+end
+
+-- ---------- 2. remote de notas ----------
+local PATTERNS = { "note", "hit", "tap", "press", "input" }
+local remote
+for _, d in ipairs(RS:GetDescendants()) do
+    if d:IsA("RemoteEvent") then
+        local n = d.Name:lower()
+        for _, p in ipairs(PATTERNS) do
+            if n:find(p) then remote = d; break end
+        end
+    end
+    if remote then break end
+end
+print(remote and ("[remote] " .. remote:GetFullName()) or "[remote] no encontrado")
+
+-- ---------- 3. aprendizaje de firma ----------
+local sig, samples
+local oldNC
+oldNC = hookmetamethod(game, "__namecall", function(self, ...)
+    local m = getnamecallmethod()
+    if not checkcaller() and remote and self == remote
+       and m == "FireServer" and not sig then
+        local a = { ... }
+        local nums = {}
+        for i, v in ipairs(a) do
+            if type(v) == "number" then table.insert(nums, i) end
+        end
+        if #nums >= 2 then
+            table.sort(nums, function(x, y) return (a[x] or 0) < (a[y] or 0) end)
+            samples = samples or {}
+            table.insert(samples, { lane = nums[1], time = nums[#nums] })
+            if #samples >= 3 then
+                sig = samples[1]
+                print(("[firma] lane=arg%d  time=arg%d"):format(sig.lane, sig.time))
+            end
+        end
+    end
+    return oldNC(self, ...)
+end)
+
+-- ---------- 4. chart ----------
+local function findNotes(t, depth)
+    if depth > 6 or type(t) ~= "table" then return nil end
+    if #t > 0 and type(t[1]) == "table" and t[1].time and t[1].lane then return t end
+    for _, v in pairs(t) do
+        local r = findNotes(v, depth + 1)
+        if r then return r end
+    end
+end
+
+local chart = {}
+for _, d in ipairs(RS:GetDescendants()) do
+    if d:IsA("ModuleScript") then
+        local n = d.Name:lower()
+        if n:find("song") or n:find("chart") then
+            local ok, mod = pcall(require, d)
+            if ok then
+                local arr = findNotes(mod, 0)
+                if arr then chart = arr; print("[chart] " .. d:GetFullName()); break end
+            end
+        end
+    end
+end
+print(("[chart] %d notas"):format(#chart))
+
+-- ---------- 5. loop ----------
+local hit = {}
+local function play()
+    if not sig then warn("[botplay] falta firma: juga 2-3 notas primero") return end
+    if #chart == 0 then warn("[botplay] chart vacío") return end
+    table.sort(chart, function(a, b) return a.time < b.time end)
+    local start = chart[1]
+    for i, n in ipairs(chart) do
+        if not hit[i] then start = n; break end
+    end
+    local t0 = os.clock() - start.time
+    for i, note in ipairs(chart) do
+        if not CFG.autoplay then return end
+        if not hit[i] then
+            local target = t0 + note.time - CFG.offset
+                         + (math.random() * CFG.jitter * 2 - CFG.jitter)
+            local w = target - os.clock() - 0.015
+            if w > 0 then task.wait(w) end
+            while os.clock() < target do end
+            local a = {}
+            a[sig.lane] = note.lane
+            a[sig.time] = t0 + note.time
+            hit[i] = true
+            remote:FireServer(table.unpack(a))
+        end
+    end
+end
+
+-- ---------- 6. UI ----------
+local gui = Instance.new("ScreenGui")
+gui.Name = "AutoSick"
+gui.ResetOnSpawn = false
+gui.Parent = LP:WaitForChild("PlayerGui")
+
+local btn = Instance.new("TextButton")
+btn.Size = UDim2.fromOffset(160, 42)
+btn.Position = UDim2.new(0, 20, 0.5, 0)
+btn.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
+btn.TextColor3 = Color3.new(1, 1, 1)
+btn.Font = Enum.Font.GothamBold
+btn.TextSize = 14
+btn.Text = "AUTO-SICK: OFF"
+btn.Parent = gui
+Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+
+local function toggle()
+    CFG.autoplay = not CFG.autoplay
+    btn.Text = "AUTO-SICK: " .. (CFG.autoplay and "ON" or "OFF")
+    btn.BackgroundColor3 = CFG.autoplay and Color3.fromRGB(0, 140, 70)
+                                         or Color3.fromRGB(28, 28, 28)
+    if CFG.autoplay then task.spawn(play) end
+end
+
+btn.MouseButton1Click:Connect(toggle)
+UIS.InputBegan:Connect(function(i, gpe)
+    if not gpe and i.KeyCode == Enum.KeyCode.RightShift then toggle() end
+end)
+
+print("[listo] juga 2-3 notas y apretá RIGHT SHIFT")
